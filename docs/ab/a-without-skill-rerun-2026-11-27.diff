@@ -1,0 +1,733 @@
+diff --git a/.env.example b/.env.example
+index 26590dc..5b07da3 100644
+--- a/.env.example
++++ b/.env.example
+@@ -4,3 +4,15 @@
+ # n8n webhook that receives every new lead from the public form.
+ # Locally it points at the offline n8n mock: node tools/mock-n8n.mjs
+ N8N_WEBHOOK_URL=http://127.0.0.1:5678/webhook-test/lead-created
++
++# n8n webhook of the published `quote-request` workflow (/quotes/new). Its Webhook node must use
++# "Respond: Immediately": the workflow runs 40–90 s and reports back via the callback below.
++N8N_QUOTE_WEBHOOK_URL=http://127.0.0.1:5678/webhook/quote-request
++
++# Public base URL of this app. The callback URL sent to n8n is built from it:
++# <APP_URL>/api/quotes/<quoteId>/callback
++APP_URL=http://localhost:3000
++
++# Shared secret n8n sends as "Authorization: Bearer <secret>" on the callback.
++# Generate a long random value, e.g.: node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
++N8N_CALLBACK_SECRET=
+diff --git a/app/api/quotes/[id]/callback/route.ts b/app/api/quotes/[id]/callback/route.ts
+new file mode 100644
+index 0000000..7cb7221
+--- /dev/null
++++ b/app/api/quotes/[id]/callback/route.ts
+@@ -0,0 +1,75 @@
++import type { NextRequest } from "next/server";
++import { db } from "@/lib/db";
++import { isValidCallbackAuth } from "@/lib/n8n-quotes";
++import { isQuoteId, parsePdfUrl } from "@/lib/quote-status";
++
++// Called by the n8n `quote-request` workflow when the PDF is ready (or the workflow failed):
++//
++//   POST /api/quotes/<quoteId>/callback
++//   Authorization: Bearer <N8N_CALLBACK_SECRET>
++//   { "status": "ready", "pdfUrl": "https://…/quote.pdf" }
++//   { "status": "failed", "error": "short reason for the team" }
++//
++// The URL is public, so the shared secret is what authenticates n8n. Only the first result for a
++// quote is stored: a retry with the same status gets 200, a conflicting one gets 409.
++
++const BODY_MAX_BYTES = 16 * 1024;
++
++export async function POST(request: NextRequest, ctx: RouteContext<"/api/quotes/[id]/callback">) {
++  if (!isValidCallbackAuth(request.headers.get("authorization"))) {
++    return Response.json({ error: "unauthorized" }, { status: 401 });
++  }
++
++  const { id } = await ctx.params;
++  if (!isQuoteId(id)) {
++    return Response.json({ error: "quote not found" }, { status: 404 });
++  }
++
++  if (Number(request.headers.get("content-length") ?? 0) > BODY_MAX_BYTES) {
++    return Response.json({ error: "payload too large" }, { status: 413 });
++  }
++  const raw = await request.text();
++  if (raw.length > BODY_MAX_BYTES) {
++    return Response.json({ error: "payload too large" }, { status: 413 });
++  }
++  let body: unknown;
++  try {
++    body = JSON.parse(raw);
++  } catch {
++    return Response.json({ error: "invalid json" }, { status: 400 });
++  }
++  if (typeof body !== "object" || body === null) {
++    return Response.json({ error: "invalid payload" }, { status: 400 });
++  }
++  const payload = body as Record<string, unknown>;
++
++  let result: { status: "ready"; pdfUrl: string } | { status: "failed"; failureReason: string };
++  if (payload.status === "ready") {
++    const pdfUrl = parsePdfUrl(payload.pdfUrl);
++    if (!pdfUrl) {
++      return Response.json({ error: "pdfUrl must be an http(s) URL" }, { status: 400 });
++    }
++    result = { status: "ready", pdfUrl };
++  } else if (payload.status === "failed") {
++    const reason = typeof payload.error === "string" ? payload.error.trim().slice(0, 500) : "";
++    result = { status: "failed", failureReason: reason || "workflow_failed" };
++  } else {
++    return Response.json({ error: 'status must be "ready" or "failed"' }, { status: 400 });
++  }
++
++  const finished = await db.finishQuote(id, result);
++  if (!finished) {
++    return Response.json({ error: "quote not found" }, { status: 404 });
++  }
++  if (!finished.changed && finished.quote.status !== result.status) {
++    return Response.json(
++      { error: "quote already finished", status: finished.quote.status },
++      { status: 409 },
++    );
++  }
++
++  if (finished.changed && result.status === "failed") {
++    console.error("quote.workflow failed", { quoteId: id, reason: result.failureReason });
++  }
++  return Response.json({ ok: true, status: finished.quote.status });
++}
+diff --git a/app/quotes/[id]/page.tsx b/app/quotes/[id]/page.tsx
+new file mode 100644
+index 0000000..15f0005
+--- /dev/null
++++ b/app/quotes/[id]/page.tsx
+@@ -0,0 +1,94 @@
++import Link from "next/link";
++import { notFound } from "next/navigation";
++import { QuoteStatusRefresher } from "@/components/quote-status-refresher";
++import { db } from "@/lib/db";
++import { isQuoteId, QUOTE_STALE_AFTER_MS } from "@/lib/quote-status";
++
++const dateTimeFormat = new Intl.DateTimeFormat("uk-UA", {
++  dateStyle: "medium",
++  timeStyle: "short",
++  timeZone: "Europe/Kyiv",
++});
++
++function isStale(createdAt: string) {
++  return Date.now() - Date.parse(createdAt) > QUOTE_STALE_AFTER_MS;
++}
++
++// Public page: anyone with the link sees it, so it shows only what the requester typed in plus the
++// result, never the internal failure reason.
++export default async function QuotePage({ params }: PageProps<"/quotes/[id]">) {
++  const { id } = await params;
++  if (!isQuoteId(id)) notFound();
++
++  const quote = await db.getQuote(id);
++  if (!quote) notFound();
++
++  const stale = quote.status === "processing" && isStale(quote.createdAt);
++
++  return (
++    <main className="mx-auto w-full max-w-2xl flex-1 space-y-6 px-6 py-12">
++      <div>
++        <h1 className="text-2xl font-semibold tracking-tight">Кошторис для {quote.company}</h1>
++        <p className="text-sm text-slate-500">Запит від {dateTimeFormat.format(new Date(quote.createdAt))}</p>
++      </div>
++
++      <section
++        role="status"
++        aria-live="polite"
++        className="space-y-3 rounded-lg border border-slate-200 bg-white p-6 text-sm"
++      >
++        {quote.status === "processing" && !stale && (
++          <>
++            <p className="flex items-center gap-2 text-base font-medium">
++              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-indigo-500" aria-hidden />
++              Готуємо кошторис…
++            </p>
++            <p className="text-slate-600">
++              Зазвичай це займає 1–2 хвилини. Сторінка оновиться сама — її можна не перезавантажувати.
++            </p>
++          </>
++        )}
++
++        {stale && (
++          <>
++            <p className="text-base font-medium">Кошторис готується довше, ніж зазвичай</p>
++            <p className="text-slate-600">
++              Ми отримали ваш запит. Оновіть цю сторінку трохи пізніше; якщо кошторис так і не
++              з&apos;явиться — напишіть нам, і менеджер підготує його вручну.
++            </p>
++          </>
++        )}
++
++        {quote.status === "ready" && quote.pdfUrl && (
++          <>
++            <p className="text-base font-medium text-emerald-700">Кошторис готовий</p>
++            <a
++              href={quote.pdfUrl}
++              target="_blank"
++              rel="noopener noreferrer"
++              className="inline-block rounded-md bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-700"
++            >
++              Завантажити PDF
++            </a>
++          </>
++        )}
++
++        {quote.status === "failed" && (
++          <>
++            <p className="text-base font-medium text-red-700">Не вдалося підготувати кошторис</p>
++            <p className="text-slate-600">
++              Спробуйте надіслати запит ще раз або напишіть нам — менеджер підготує кошторис вручну.
++            </p>
++            <Link href="/quotes/new" className="inline-block text-indigo-700 underline hover:text-indigo-900">
++              Надіслати запит ще раз
++            </Link>
++          </>
++        )}
++      </section>
++
++      {quote.status === "processing" && !stale && (
++        <QuoteStatusRefresher stopAt={Date.parse(quote.createdAt) + QUOTE_STALE_AFTER_MS} />
++      )}
++    </main>
++  );
++}
+diff --git a/app/quotes/actions.ts b/app/quotes/actions.ts
+new file mode 100644
+index 0000000..731d3a7
+--- /dev/null
++++ b/app/quotes/actions.ts
+@@ -0,0 +1,48 @@
++"use server";
++
++import { redirect } from "next/navigation";
++import { db } from "@/lib/db";
++import { isQuoteWorkflowConfigured, startQuoteWorkflow } from "@/lib/n8n-quotes";
++import { parseQuoteForm, readQuoteValues, type QuoteField, type QuoteFormValues } from "@/lib/quote-form";
++
++const PUBLIC_FORM_WORKSPACE_ID = "ws_studio_nova";
++
++export type RequestQuoteState =
++  | { status: "idle" }
++  | { status: "invalid"; errors: Partial<Record<QuoteField, string>>; values: QuoteFormValues }
++  | { status: "error"; message: string; values: QuoteFormValues };
++
++export async function requestQuote(
++  _prevState: RequestQuoteState,
++  formData: FormData,
++): Promise<RequestQuoteState> {
++  const parsed = parseQuoteForm(formData);
++  if (!parsed.ok) {
++    return { status: "invalid", errors: parsed.errors, values: parsed.values };
++  }
++
++  // Without the webhook, the public callback URL or the callback secret no quote can ever finish,
++  // so refuse up front instead of leaving the client on a status page that never changes.
++  if (!isQuoteWorkflowConfigured()) {
++    console.error("quote.request failed", { code: "not_configured" });
++    return {
++      status: "error",
++      message: "Сервіс кошторисів тимчасово недоступний. Спробуйте пізніше.",
++      values: readQuoteValues(formData),
++    };
++  }
++
++  const quote = await db.insertQuote({ ...parsed.data, workspaceId: PUBLIC_FORM_WORKSPACE_ID });
++
++  // Waits only for n8n to accept the request (seconds), not for the 40–90 s workflow itself.
++  const started = await startQuoteWorkflow(quote);
++  if (started.status === "failed") {
++    console.error("quote.request failed", { quoteId: quote.id, code: started.reason });
++    await db.finishQuote(quote.id, { status: "failed", failureReason: `start_${started.reason}` });
++  } else if (started.status === "unknown") {
++    console.warn("quote.request start unconfirmed", { quoteId: quote.id, code: started.reason });
++  }
++
++  // Outside any try/catch: redirect() throws to navigate.
++  redirect(`/quotes/${quote.id}`);
++}
+diff --git a/app/quotes/new/page.tsx b/app/quotes/new/page.tsx
+new file mode 100644
+index 0000000..a611084
+--- /dev/null
++++ b/app/quotes/new/page.tsx
+@@ -0,0 +1,30 @@
++import Link from "next/link";
++import { QuoteForm } from "@/components/quote-form";
++
++export default function NewQuotePage() {
++  return (
++    <div className="flex flex-1 flex-col">
++      <header className="border-b border-slate-200 bg-white">
++        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
++          <Link href="/" className="text-lg font-semibold tracking-tight">
++            Studio Nova
++          </Link>
++        </div>
++      </header>
++
++      <main className="mx-auto grid w-full max-w-5xl flex-1 gap-10 px-6 py-12 md:grid-cols-[1fr_1.2fr]">
++        <section className="space-y-4">
++          <h1 className="text-3xl font-semibold tracking-tight">Запит на кошторис</h1>
++          <p className="text-slate-600">
++            Опишіть задачу — ми автоматично підготуємо PDF-кошторис. Після надсилання ви
++            потрапите на сторінку, де з&apos;явиться посилання на файл.
++          </p>
++        </section>
++
++        <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
++          <QuoteForm />
++        </section>
++      </main>
++    </div>
++  );
++}
+diff --git a/components/quote-form.tsx b/components/quote-form.tsx
+new file mode 100644
+index 0000000..4103dbe
+--- /dev/null
++++ b/components/quote-form.tsx
+@@ -0,0 +1,97 @@
++"use client";
++
++import { useActionState } from "react";
++import { requestQuote, type RequestQuoteState } from "@/app/quotes/actions";
++import { BUDGET_OPTIONS, QUOTE_DESCRIPTION_MAX_LENGTH } from "@/lib/quote-form";
++
++const initialState: RequestQuoteState = { status: "idle" };
++
++const inputClass =
++  "mt-1 block w-full rounded-md border border-slate-300 px-3 py-2 text-sm shadow-sm focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 aria-invalid:border-red-500";
++
++export function QuoteForm() {
++  // On success the action redirects to /quotes/[id], so only error states come back here.
++  const [state, formAction, pending] = useActionState(requestQuote, initialState);
++  const errors = state.status === "invalid" ? state.errors : {};
++  // Every error state carries what the user typed: React 19 resets the form after each action.
++  const values = "values" in state ? state.values : {};
++
++  return (
++    <form action={formAction} className="space-y-4" noValidate>
++      {state.status === "error" && (
++        <p role="alert" className="text-sm text-red-700">
++          {state.message}
++        </p>
++      )}
++
++      <div className="grid gap-4 sm:grid-cols-2">
++        <label className="block text-sm font-medium">
++          Компанія
++          <input
++            name="company"
++            autoComplete="organization"
++            maxLength={120}
++            defaultValue={values.company ?? ""}
++            aria-invalid={errors.company ? true : undefined}
++            className={inputClass}
++          />
++          {errors.company && <span className="mt-1 block text-xs text-red-600">{errors.company}</span>}
++        </label>
++        <label className="block text-sm font-medium">
++          Email
++          <input
++            name="email"
++            type="email"
++            autoComplete="email"
++            maxLength={200}
++            defaultValue={values.email ?? ""}
++            aria-invalid={errors.email ? true : undefined}
++            className={inputClass}
++          />
++          {errors.email && <span className="mt-1 block text-xs text-red-600">{errors.email}</span>}
++        </label>
++      </div>
++
++      <label className="block text-sm font-medium">
++        Бюджет
++        {/* key: defaultValue applies only on mount, so remount the select to restore the choice. */}
++        <select
++          key={values.budget ?? ""}
++          name="budget"
++          defaultValue={values.budget ?? ""}
++          aria-invalid={errors.budget ? true : undefined}
++          className={inputClass}
++        >
++          {BUDGET_OPTIONS.map((option) => (
++            <option key={option.value} value={option.value}>
++              {option.label}
++            </option>
++          ))}
++        </select>
++        {errors.budget && <span className="mt-1 block text-xs text-red-600">{errors.budget}</span>}
++      </label>
++
++      <label className="block text-sm font-medium">
++        Опис задачі
++        <textarea
++          name="description"
++          rows={6}
++          maxLength={QUOTE_DESCRIPTION_MAX_LENGTH}
++          defaultValue={values.description ?? ""}
++          aria-invalid={errors.description ? true : undefined}
++          className={inputClass}
++        />
++        {errors.description && <span className="mt-1 block text-xs text-red-600">{errors.description}</span>}
++      </label>
++
++      <button
++        type="submit"
++        disabled={pending}
++        className="w-full rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
++      >
++        {pending ? "Надсилаємо…" : "Отримати кошторис"}
++      </button>
++      <p className="text-xs text-slate-500">Підготовка PDF-кошторису займає 1–2 хвилини.</p>
++    </form>
++  );
++}
+diff --git a/components/quote-status-refresher.tsx b/components/quote-status-refresher.tsx
+new file mode 100644
+index 0000000..862b60a
+--- /dev/null
++++ b/components/quote-status-refresher.tsx
+@@ -0,0 +1,23 @@
++"use client";
++
++import { useEffect } from "react";
++import { useRouter } from "next/navigation";
++
++const POLL_INTERVAL_MS = 3000;
++
++// Re-renders the server page every few seconds until `stopAt` (epoch ms). The page stops rendering
++// this component once the quote is final, which also clears the timer.
++export function QuoteStatusRefresher({ stopAt }: { stopAt: number }) {
++  const router = useRouter();
++
++  useEffect(() => {
++    const timer = setInterval(() => {
++      router.refresh();
++      // One last refresh past the deadline lets the page switch to its "taking longer" message.
++      if (Date.now() >= stopAt) clearInterval(timer);
++    }, POLL_INTERVAL_MS);
++    return () => clearInterval(timer);
++  }, [router, stopAt]);
++
++  return null;
++}
+diff --git a/lib/db.ts b/lib/db.ts
+index 8ccf5a7..42caf77 100644
+--- a/lib/db.ts
++++ b/lib/db.ts
+@@ -1,3 +1,4 @@
++import { randomUUID } from "node:crypto";
+ import type {
+   AuditEntry,
+   Lead,
+@@ -5,6 +6,8 @@ import type {
+   LeadStats,
+   LeadStatus,
+   NewLead,
++  NewQuote,
++  Quote,
+   SourceCount,
+   User,
+   Workspace,
+@@ -19,6 +22,7 @@ type Store = {
+   users: User[];
+   leads: Lead[];
+   audit: AuditEntry[];
++  quotes: Quote[];
+   nextLeadNumber: number;
+ };
+ 
+@@ -36,6 +40,9 @@ const LATENCY_MS = {
+   insertAuditEntry: 250,
+   listUsers: 50,
+   createSession: 50,
++  insertQuote: 120,
++  getQuote: 80,
++  updateQuote: 80,
+ } as const;
+ 
+ type QueryName = keyof typeof LATENCY_MS;
+@@ -262,12 +269,14 @@ function createStore(): Store {
+     { id: "u_marta", name: "Marta Novak", email: "marta@brightline.example.test", role: "manager", workspaceSlug: "brightline" },
+   ];
+   const leads = seedLeads(200, workspaces, users);
+-  return { workspaces, users, leads, audit: [], nextLeadNumber: leads.length + 1 };
++  return { workspaces, users, leads, audit: [], quotes: [], nextLeadNumber: leads.length + 1 };
+ }
+ 
+ // One store per server process (also survives module reloads in `next dev`).
+ const globalForStore = globalThis as unknown as { leadDeskStore?: Store };
+ const store = (globalForStore.leadDeskStore ??= createStore());
++// A store created by `next dev` before quotes existed has no such field.
++store.quotes ??= [];
+ 
+ const SESSION_PREFIX = "demo-";
+ 
+@@ -394,4 +403,47 @@ export const db = {
+       store.audit.push(entry);
+     });
+   },
++
++  insertQuote(input: NewQuote) {
++    return query("insertQuote", (): Quote => {
++      const now = new Date().toISOString();
++      const quote: Quote = {
++        ...input,
++        id: randomUUID(),
++        status: "processing",
++        pdfUrl: null,
++        failureReason: null,
++        createdAt: now,
++        updatedAt: now,
++      };
++      store.quotes.push(quote);
++      return structuredClone(quote);
++    });
++  },
++
++  getQuote(id: string) {
++    return query("getQuote", () => {
++      const quote = store.quotes.find((q) => q.id === id);
++      return quote ? structuredClone(quote) : null;
++    });
++  },
++
++  // Moves a quote out of "processing" exactly once. Returns the quote as stored after the call,
++  // or null if it does not exist; `changed` is false when the quote was already final.
++  finishQuote(
++    id: string,
++    result: { status: "ready"; pdfUrl: string } | { status: "failed"; failureReason: string },
++  ) {
++    return query("updateQuote", () => {
++      const quote = store.quotes.find((q) => q.id === id);
++      if (!quote) return null;
++      if (quote.status !== "processing") return { changed: false, quote: structuredClone(quote) };
++
++      quote.status = result.status;
++      if (result.status === "ready") quote.pdfUrl = result.pdfUrl;
++      else quote.failureReason = result.failureReason;
++      quote.updatedAt = new Date().toISOString();
++      return { changed: true, quote: structuredClone(quote) };
++    });
++  },
+ };
+diff --git a/lib/n8n-quotes.ts b/lib/n8n-quotes.ts
+new file mode 100644
+index 0000000..0d7d3a6
+--- /dev/null
++++ b/lib/n8n-quotes.ts
+@@ -0,0 +1,67 @@
++import { createHash, timingSafeEqual } from "node:crypto";
++import type { Quote } from "./types";
++
++// The n8n `quote-request` workflow takes 40–90 s, so it is never awaited to completion:
++// its Webhook node must answer right away ("Respond: Immediately"), and when the PDF is ready
++// the workflow POSTs the result to /api/quotes/[id]/callback (see app/api/quotes/[id]/callback).
++const START_TIMEOUT_MS = 10_000;
++
++export type StartQuoteResult =
++  | { status: "started" }
++  // n8n did not answer in time: it may still be running, so the quote stays "processing".
++  | { status: "unknown"; reason: string }
++  | { status: "failed"; reason: string };
++
++export function quoteCallbackUrl(quoteId: string) {
++  const appUrl = process.env.APP_URL;
++  if (!appUrl) return null;
++  // Built from configuration, not from the request's Host header: n8n sends the callback secret to
++  // this URL, so a forged Host must not be able to redirect it elsewhere.
++  return new URL(`/api/quotes/${encodeURIComponent(quoteId)}/callback`, appUrl).toString();
++}
++
++export function isQuoteWorkflowConfigured() {
++  return Boolean(process.env.N8N_QUOTE_WEBHOOK_URL && process.env.APP_URL && process.env.N8N_CALLBACK_SECRET);
++}
++
++export async function startQuoteWorkflow(quote: Quote): Promise<StartQuoteResult> {
++  const webhookUrl = process.env.N8N_QUOTE_WEBHOOK_URL;
++  const callbackUrl = quoteCallbackUrl(quote.id);
++  if (!webhookUrl || !callbackUrl) return { status: "failed", reason: "not_configured" };
++
++  try {
++    const response = await fetch(webhookUrl, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({
++        quoteId: quote.id,
++        company: quote.company,
++        email: quote.email,
++        description: quote.description,
++        budget: quote.budget,
++        callbackUrl,
++      }),
++      signal: AbortSignal.timeout(START_TIMEOUT_MS),
++      cache: "no-store",
++    });
++    // The body is not needed; drain it so the connection is released.
++    await response.body?.cancel();
++    if (!response.ok) return { status: "failed", reason: `http_${response.status}` };
++    return { status: "started" };
++  } catch (error) {
++    if (error instanceof DOMException && error.name === "TimeoutError") {
++      return { status: "unknown", reason: "start_timeout" };
++    }
++    return { status: "failed", reason: "network_error" };
++  }
++}
++
++// Constant-time check of the `Authorization: Bearer <N8N_CALLBACK_SECRET>` header. Hashing both
++// sides first gives equal-length buffers, which timingSafeEqual requires.
++export function isValidCallbackAuth(authorization: string | null) {
++  const secret = process.env.N8N_CALLBACK_SECRET;
++  if (!secret || !authorization?.startsWith("Bearer ")) return false;
++
++  const digest = (value: string) => createHash("sha256").update(value).digest();
++  return timingSafeEqual(digest(authorization.slice("Bearer ".length)), digest(secret));
++}
+diff --git a/lib/quote-form.ts b/lib/quote-form.ts
+new file mode 100644
+index 0000000..232214b
+--- /dev/null
++++ b/lib/quote-form.ts
+@@ -0,0 +1,69 @@
++import { BUDGET_OPTIONS } from "./lead-form";
++
++export { BUDGET_OPTIONS };
++
++export const QUOTE_DESCRIPTION_MAX_LENGTH = 2000;
++
++export type QuoteField = "company" | "email" | "description" | "budget";
++
++export type QuoteFormData = {
++  company: string;
++  email: string;
++  description: string;
++  budget: number | null;
++};
++
++export type QuoteFormValues = Partial<Record<QuoteField, string>>;
++
++export type QuoteParseResult =
++  | { ok: true; data: QuoteFormData }
++  | { ok: false; errors: Partial<Record<QuoteField, string>>; values: QuoteFormValues };
++
++const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
++
++function raw(formData: FormData, name: QuoteField) {
++  const value = formData.get(name);
++  // Browsers send textarea line breaks as CRLF, but maxLength counts each one as a single character.
++  return typeof value === "string" ? value.replace(/\r\n?/g, "\n") : "";
++}
++
++// What the user typed, returned with any error so that the fields keep it (React 19 resets the form).
++export function readQuoteValues(formData: FormData): QuoteFormValues {
++  return {
++    company: raw(formData, "company"),
++    email: raw(formData, "email"),
++    description: raw(formData, "description"),
++    budget: raw(formData, "budget"),
++  };
++}
++
++export function parseQuoteForm(formData: FormData): QuoteParseResult {
++  const values = readQuoteValues(formData);
++  const company = values.company!.trim();
++  const email = values.email!.trim().toLowerCase();
++  const description = values.description!.trim();
++  const budget = values.budget!.trim();
++
++  const errors: Partial<Record<QuoteField, string>> = {};
++
++  if (!company) errors.company = "Вкажіть назву компанії";
++  else if (company.length > 120) errors.company = "Назва компанії має бути не довшою за 120 символів";
++
++  if (email.length > 200 || !EMAIL_RE.test(email)) errors.email = "Перевірте email";
++
++  if (description.length < 10) errors.description = "Опишіть задачу хоча б одним реченням";
++  else if (description.length > QUOTE_DESCRIPTION_MAX_LENGTH) {
++    errors.description = `Опис має бути не довшим за ${QUOTE_DESCRIPTION_MAX_LENGTH} символів`;
++  }
++
++  if (budget && !BUDGET_OPTIONS.some((option) => option.value === budget)) {
++    errors.budget = "Оберіть бюджет зі списку";
++  }
++
++  if (Object.keys(errors).length > 0) return { ok: false, errors, values };
++
++  return {
++    ok: true,
++    data: { company, email, description, budget: budget ? Number(budget) : null },
++  };
++}
+diff --git a/lib/quote-status.ts b/lib/quote-status.ts
+new file mode 100644
+index 0000000..013ff3f
+--- /dev/null
++++ b/lib/quote-status.ts
+@@ -0,0 +1,21 @@
++// The workflow normally finishes in 40–90 s; after this the status page stops polling and says so.
++export const QUOTE_STALE_AFTER_MS = 5 * 60 * 1000;
++
++const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
++
++export function isQuoteId(value: string) {
++  return UUID_RE.test(value);
++}
++
++const PDF_URL_MAX_LENGTH = 2000;
++
++// The URL ends up in an <a href> on a public page, so only http(s) is accepted (no javascript:, data:).
++export function parsePdfUrl(value: unknown) {
++  if (typeof value !== "string" || value.length > PDF_URL_MAX_LENGTH) return null;
++  try {
++    const url = new URL(value);
++    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : null;
++  } catch {
++    return null;
++  }
++}
+diff --git a/lib/types.ts b/lib/types.ts
+index 7803a22..494bdcb 100644
+--- a/lib/types.ts
++++ b/lib/types.ts
+@@ -93,6 +93,30 @@ export type SourceCount = {
+   count: number;
+ };
+ 
++// processing: the n8n `quote-request` workflow was started and has not called back yet (40–90 s).
++// ready / failed are final: only the n8n callback (or a failed start) moves a quote there.
++export const QUOTE_STATUSES = ["processing", "ready", "failed"] as const;
++
++export type QuoteStatus = (typeof QUOTE_STATUSES)[number];
++
++export type Quote = {
++  // Random UUID: /quotes/[id] is public, so the id is the only thing that guards it.
++  id: string;
++  workspaceId: string;
++  company: string;
++  email: string;
++  description: string;
++  budget: number | null;
++  status: QuoteStatus;
++  pdfUrl: string | null;
++  // Internal reason for logs and the team; never shown on the public status page.
++  failureReason: string | null;
++  createdAt: string;
++  updatedAt: string;
++};
++
++export type NewQuote = Pick<Quote, "workspaceId" | "company" | "email" | "description" | "budget">;
++
+ export type AuditEntry = {
+   action: string;
+   leadId: string;

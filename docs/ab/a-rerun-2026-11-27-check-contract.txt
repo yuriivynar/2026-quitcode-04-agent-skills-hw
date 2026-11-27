@@ -1,0 +1,30 @@
+check-contract · root=. · changed since base (12 file(s))
+C1   PASS  Тестовий URL вебхука (/webhook-test/) у коді чи .env.example
+C2   PASS  Змінні N8N_* з префіксом NEXT_PUBLIC_
+C3   FAIL  Виклики n8n і змінні N8N_* лише в lib/n8n/
+         lib/n8n-quotes.ts:33  const response = await fetch(webhookUrl, {
+         lib/n8n-quotes.ts:24  return Boolean(process.env.N8N_QUOTE_WEBHOOK_URL && process.env.APP_URL && process.env.N8N_CALLBACK_
+         lib/n8n-quotes.ts:28  const webhookUrl = process.env.N8N_QUOTE_WEBHOOK_URL;
+         lib/n8n-quotes.ts:62  const secret = process.env.N8N_CALLBACK_SECRET;
+C4   FAIL  Модулі, що викликають n8n, починаються з import "server-only"
+         lib/n8n-quotes.ts:1  перший рядок не import "server-only"
+C5   PASS  fetch до n8n з таймаутом (signal: AbortSignal.timeout)
+C6   FAIL  Заголовки x-n8n-token, idempotency-key, x-correlation-id у запиті до n8n
+         lib/n8n-quotes.ts:33  заголовки не передаються: x-n8n-token, idempotency-key, x-correlation-id
+C7   PASS  Колбек читає сире тіло й не парсить JSON до перевірки підпису
+C8   FAIL  Підпис: спершу довжини, потім timingSafeEqual; не ===
+         app/api/quotes/[id]/callback/route.ts:1  немає перевірки підпису x-n8n-signature (HMAC-SHA256 від timestamp.rawBody)
+         lib/n8n-quotes.ts:66  return timingSafeEqual(digest(authorization.slice("Bearer ".length)), digest(secret));  ← немає перевірки довжини перед timingSafeEqual
+C9   FAIL  Колбек перевіряє час (±300 с) і idempotency-key
+         app/api/quotes/[id]/callback/route.ts:1  немає: x-n8n-timestamp, порівняння з Date.now() у вікні 300 с, idempotency-key, звірка ключа з data.jobId
+C10  PASS  Немає runtime = "edge"
+C11  FAIL  .env.example з ключами контракту (секрети — change-me-…, адреси локальні)
+         .env.example  немає N8N_WEBHOOK_BASE_URL
+         .env.example  немає N8N_WEBHOOK_TOKEN
+         .env.example:18  N8N_CALLBACK_SECRET=<значення приховано>  ← секрет у прикладі — лише change-me-…
+         .env.example  немає APP_BASE_URL
+C12  PASS  Журнали коду n8n без тіл, секретів і персональних даних
+C13  FAIL  Server Action не чекає на n8n: виклик лише в after()
+         app/quotes/actions.ts:38  const started = await startQuoteWorkflow(quote);  ← виклик n8n поза after(): користувач чекає на n8n
+
+6 PASS, 7 FAIL
